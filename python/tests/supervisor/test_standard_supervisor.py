@@ -210,14 +210,20 @@ class TestStandardSupervisor:
     @patch(
         "model_hosting_container_standards.supervisor.scripts.standard_supervisor.write_supervisord_config"
     )
-    def test_run_success_flow(self, mock_write_config, mock_parse_env):
-        """Test successful run flow."""
-        # Mock configuration
+    def test_run_requested_shutdown_returns_supervisord_code(
+        self, mock_write_config, mock_parse_env
+    ):
+        """A shutdown the entrypoint requested returns supervisord's own code.
+
+        When the entrypoint has received an external SIGTERM/SIGINT (modelled
+        here by ``shutdown_requested`` being True), supervisord's exit is
+        expected, so the entrypoint returns supervisord's exit code unchanged
+        (0 for a clean SageMaker/Docker stop) rather than failing closed.
+        """
         mock_config = Mock()
         mock_config.config_path = "/tmp/test.conf"
         mock_parse_env.return_value = mock_config
 
-        # Mock process manager
         mock_process = Mock()
         mock_process.poll.side_effect = [None, None, 0]  # Running, then exit
         mock_process.returncode = 0
@@ -225,6 +231,8 @@ class TestStandardSupervisor:
         supervisor = StandardSupervisor()
         supervisor.process_manager.start = Mock(return_value=mock_process)
         supervisor.signal_handler.setup = Mock()
+        # Simulate the entrypoint having handled an external termination signal.
+        supervisor.signal_handler.shutdown_requested = True
 
         with patch.object(sys, "argv", ["standard-supervisor", "echo", "test"]):
             with patch("time.sleep"):  # Mock sleep to speed up test
@@ -233,6 +241,75 @@ class TestStandardSupervisor:
         assert result == 0
         mock_write_config.assert_called_once()
         supervisor.process_manager.start.assert_called_once()
+
+    @patch(
+        "model_hosting_container_standards.supervisor.scripts.standard_supervisor.parse_environment_variables"
+    )
+    @patch(
+        "model_hosting_container_standards.supervisor.scripts.standard_supervisor.write_supervisord_config"
+    )
+    def test_run_fails_closed_on_unrequested_shutdown(
+        self, mock_write_config, mock_parse_env, tmp_path
+    ):
+        """An unrequested supervisord shutdown must fail the container closed.
+
+        The FATAL event listener shuts supervisord down, which exits gracefully
+        (code 0). The entrypoint did NOT request that shutdown
+        (``shutdown_requested`` is False), so the container must fail closed with
+        exit code 1 so orchestrators replace the host. The decision depends only
+        on whether the entrypoint requested the shutdown.
+        """
+        config_path = str(tmp_path / "supervisord.conf")
+        mock_config = Mock()
+        mock_config.config_path = config_path
+        mock_parse_env.return_value = mock_config
+
+        mock_process = Mock()
+        mock_process.poll.side_effect = [None, 0]
+        mock_process.returncode = 0  # graceful supervisord shutdown exits 0
+
+        supervisor = StandardSupervisor()
+        supervisor.process_manager.start = Mock(return_value=mock_process)
+        supervisor.signal_handler.setup = Mock()
+
+        with patch.object(sys, "argv", ["standard-supervisor", "echo", "test"]):
+            with patch("time.sleep"):
+                result = supervisor.run()
+
+        assert result == 1
+
+    @patch(
+        "model_hosting_container_standards.supervisor.scripts.standard_supervisor.parse_environment_variables"
+    )
+    @patch(
+        "model_hosting_container_standards.supervisor.scripts.standard_supervisor.write_supervisord_config"
+    )
+    def test_run_fails_closed_when_supervisord_dies_nonzero(
+        self, mock_write_config, mock_parse_env, tmp_path
+    ):
+        """An unexpected supervisord death (nonzero exit) also fails closed.
+
+        Any supervisord exit the entrypoint did not request -- whatever code
+        supervisord returns -- must map to container exit code 1.
+        """
+        config_path = str(tmp_path / "supervisord.conf")
+        mock_config = Mock()
+        mock_config.config_path = config_path
+        mock_parse_env.return_value = mock_config
+
+        mock_process = Mock()
+        mock_process.poll.side_effect = [None, 3]
+        mock_process.returncode = 3  # unexpected supervisord death
+
+        supervisor = StandardSupervisor()
+        supervisor.process_manager.start = Mock(return_value=mock_process)
+        supervisor.signal_handler.setup = Mock()
+
+        with patch.object(sys, "argv", ["standard-supervisor", "echo", "test"]):
+            with patch("time.sleep"):
+                result = supervisor.run()
+
+        assert result == 1
 
     @patch(
         "model_hosting_container_standards.supervisor.scripts.standard_supervisor.parse_environment_variables"

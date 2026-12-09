@@ -5,6 +5,7 @@ These tests focus on the configuration generation logic
 without requiring actual file I/O or supervisor processes.
 """
 
+import shlex
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -82,6 +83,196 @@ class TestGetBaseConfigTemplate:
         assert supervisord_section["loglevel"] == "debug"
         assert supervisord_section["logfile"] == "/dev/null"
         assert "test_program" in supervisord_section["pidfile"]
+
+    def test_fatal_eventlistener_section_present(self):
+        """The base template must register a PROCESS_STATE_FATAL event listener.
+
+        This is the fail-closed mechanism: without it, supervisord stays alive
+        on FATAL and the container black-holes.
+        """
+        template = get_base_config_template(
+            program_name="app",
+            log_level="info",
+            framework_command="echo test",
+            auto_restart="true",
+            max_start_retries=3,
+        )
+
+        assert "eventlistener:fatal_exit" in template
+        listener = template["eventlistener:fatal_exit"]
+        assert listener["events"] == "PROCESS_STATE_FATAL"
+        assert listener["autostart"] == "true"
+        # The listener protocol owns stdout; it must not be echoed to the
+        # container's stdout stream.
+        assert listener["stdout_logfile"] == "/dev/null"
+        assert "scripts.fatal_listener" in listener["command"]
+
+    def test_fatal_eventlistener_uses_given_interpreter(self):
+        """The listener command must honor the given interpreter."""
+        template = get_base_config_template(
+            program_name="app",
+            log_level="info",
+            framework_command="echo test",
+            auto_restart="true",
+            max_start_retries=3,
+            python_executable="/opt/venv/bin/python",
+        )
+
+        command = template["eventlistener:fatal_exit"]["command"]
+        assert command.startswith("/opt/venv/bin/python -m ")
+        assert command.endswith("scripts.fatal_listener")
+
+    def test_fatal_eventlistener_quotes_interpreter_with_space(self):
+        """A python_executable path containing a space must stay one token.
+
+        supervisord re-parses the ``command=`` value with ``shlex.split``. If
+        the interpreter path is interpolated raw, a space in it (e.g. a venv at
+        "/opt/my venv/bin/python") splits into two tokens and the event listener
+        fails to start, silently defeating the fail-closed guarantee.
+        """
+        template = get_base_config_template(
+            program_name="app",
+            log_level="info",
+            framework_command="echo test",
+            auto_restart="true",
+            max_start_retries=3,
+            python_executable="/opt/my venv/bin/python",
+        )
+
+        command = template["eventlistener:fatal_exit"]["command"]
+        # Parse exactly as supervisord does.
+        tokens = shlex.split(command)
+        # Interpreter survives as a single intact token.
+        assert tokens[0] == "/opt/my venv/bin/python"
+        assert tokens[1] == "-m"
+        assert tokens[2] == (
+            "model_hosting_container_standards.supervisor.scripts.fatal_listener"
+        )
+
+    def test_generated_config_contains_eventlistener(self):
+        """generate_supervisord_config should emit the eventlistener section."""
+        config = SupervisorConfig(
+            auto_recovery=True, max_start_retries=3, log_level="info"
+        )
+
+        result = generate_supervisord_config(config, "echo test", "app")
+
+        assert "[eventlistener:fatal_exit]" in result
+        assert "events = PROCESS_STATE_FATAL" in result
+
+    def test_fatal_eventlistener_escapes_percent_in_interpreter(self):
+        """A '%' (with a space) in the interpreter must survive supervisord parsing.
+
+        supervisord expands ``%(...)s`` in ``command=`` (plain
+        ``value % expansions``) *before* ``shlex.split``. A literal '%' must be
+        doubled to '%%' so it round-trips to a single '%' instead of raising on
+        an unknown/incomplete format key. This is the second half of the quoting
+        concern alongside shell-quoting for spaces.
+        """
+        template = get_base_config_template(
+            program_name="app",
+            log_level="info",
+            framework_command="echo test",
+            auto_restart="true",
+            max_start_retries=3,
+            python_executable="/opt/py%dir/my venv/python",
+        )
+
+        command = template["eventlistener:fatal_exit"]["command"]
+        # Stored value doubles the percents so supervisord's %(...)s expansion
+        # of command= collapses them back to a single literal '%'.
+        assert "%%" in command
+        # Reproduce supervisord's parse: expand %(...)s, then shlex.split.
+        tokens = shlex.split(command % {})
+        assert tokens[0] == "/opt/py%dir/my venv/python"
+        assert tokens[1] == "-m"
+        assert tokens[2] == (
+            "model_hosting_container_standards.supervisor.scripts.fatal_listener"
+        )
+
+    def test_program_command_escapes_percent(self):
+        """A '%' in the launch command must be doubled in the program command.
+
+        supervisord re-applies its own %(...)s expansion to command= at runtime,
+        so a launch command carrying a literal '%' (e.g. a vLLM arg value) must
+        be doubled to '%%' to survive as a single literal '%' in argv. The
+        program's command= escapes '%' to '%%' just like the listener's
+        interpreter does. (The INI writer uses configparser(interpolation=None),
+        so configparser itself does not reject or require escaping a '%'.)
+        """
+        template = get_base_config_template(
+            program_name="app",
+            log_level="info",
+            framework_command="serve --arg 50%done",
+            auto_restart="true",
+            max_start_retries=3,
+        )
+
+        command = template["program:app"]["command"]
+        assert command == "serve --arg 50%%done"
+        # supervisord's %(...)s expansion recovers the single literal '%'.
+        assert command % {} == "serve --arg 50%done"
+
+    def test_generated_config_with_percent_command_round_trips(self):
+        """generate_supervisord_config must not raise on a '%' launch command.
+
+        The INI writer uses configparser(interpolation=None), so a lone '%' is
+        serialized verbatim rather than rejected. This exercises the full write
+        path end to end for both the launch command and the listener
+        interpreter, and that supervisord's runtime %(...)s expansion recovers
+        the original values.
+        """
+        import configparser
+
+        config = SupervisorConfig(
+            auto_recovery=True, max_start_retries=3, log_level="info"
+        )
+
+        result = generate_supervisord_config(
+            config,
+            "serve --arg 50%done",
+            "app",
+            python_executable="/opt/py%dir/python",
+        )
+
+        parsed = configparser.ConfigParser()
+        parsed.read_string(result)
+        # Read raw so the doubled percent is intact, then apply supervisord's
+        # expand step to recover the original values.
+        raw_program = parsed.get("program:app", "command", raw=True)
+        assert raw_program % {} == "serve --arg 50%done"
+        raw_listener = parsed.get("eventlistener:fatal_exit", "command", raw=True)
+        tokens = shlex.split(raw_listener % {})
+        assert tokens[0] == "/opt/py%dir/python"
+
+    def test_custom_section_percent_value_does_not_fail_generation(self):
+        """A '%' in a custom SUPERVISOR_* override must not break generation.
+
+        configparser is only a serializer here, so it must not reject or rewrite
+        a custom value because it contains '%'. Custom sections are authored as
+        supervisord config and are written verbatim: a literal '%' is left for
+        the author to double (as supervisord requires), and a '%(ENV_X)s'
+        expansion is preserved rather than escaped. Escaping every value here
+        would corrupt such expansions, so generation must simply not fail.
+        """
+        import configparser
+
+        config = SupervisorConfig(
+            auto_recovery=True,
+            max_start_retries=3,
+            log_level="info",
+            custom_sections={
+                "program:app": {"environment": "PCT=50%,HOME=%(ENV_HOME)s"}
+            },
+        )
+
+        # Must not raise ConfigurationError while writing the INI.
+        result = generate_supervisord_config(config, "echo test", "app")
+
+        parsed = configparser.ConfigParser(interpolation=None)
+        parsed.read_string(result)
+        # Written verbatim: the lone '%' and the %(...)s expansion are intact.
+        assert parsed.get("program:app", "environment") == "PCT=50%,HOME=%(ENV_HOME)s"
 
 
 class TestMergeCustomSections:
