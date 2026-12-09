@@ -80,12 +80,18 @@ class SignalHandler:
         self.process_manager = process_manager
         self.logger = logger
         self._original_handlers: Dict[int, Any] = {}
+        # True once the entrypoint itself has received an external termination
+        # signal (SIGTERM/SIGINT from SageMaker/Docker). The entrypoint uses
+        # this to tell a shutdown it requested (exit with supervisord's code)
+        # apart from an unrequested supervisord shutdown (fail closed, exit 1).
+        self.shutdown_requested = False
 
     def setup(self) -> None:
         """Set up signal handlers."""
 
         def signal_handler(signum: int, frame) -> None:
             self.logger.info(f"Received signal {signum}, shutting down...")
+            self.shutdown_requested = True
             self._restore_default_handlers()
             self.process_manager.terminate()
             sys.exit(0)
@@ -201,6 +207,7 @@ class StandardSupervisor:
                 config=config,
                 launch_command=shlex.join(launch_command),
                 program_name=program_name,
+                python_executable=sys.executable,
             )
 
             supervisord_process = self.process_manager.start(config_path)
@@ -214,7 +221,32 @@ class StandardSupervisor:
 
             exit_code = supervisord_process.returncode
             self.logger.info(f"Supervisord exited with code: {exit_code}")
-            return exit_code
+
+            # Reaching here means supervisord exited WITHOUT the entrypoint
+            # requesting it. A normal/requested shutdown (SIGTERM/SIGINT from
+            # SageMaker/Docker) is handled by SignalHandler, which terminates
+            # supervisord and exits this process with code 0 before control
+            # returns here -- so that path never reaches this code. Any
+            # supervisord exit observed at this point is therefore unrequested:
+            # a FATAL-triggered shutdown from our event listener, or an
+            # unexpected supervisord death. Fail closed with exit code 1 so
+            # orchestrators (SageMaker, Docker, Kubernetes) replace the host.
+            # The FATAL event listener logs (to stderr) which program went
+            # FATAL, so no additional state is tracked here.
+            if self.signal_handler.shutdown_requested:
+                # Defensive fallback: the signal handler exits the process
+                # directly today, so this branch is normally unreachable. If a
+                # future change lets the handler fall through to here, honor the
+                # requested graceful shutdown and return supervisord's own code.
+                return exit_code
+
+            self.logger.error(
+                "Supervisord shut down without a shutdown request from the "
+                f"entrypoint (supervisord exit code {exit_code}); this means "
+                "the supervised program reached FATAL or supervisord died "
+                "unexpectedly. Exiting with code 1 so the container is replaced."
+            )
+            return 1
 
         except Exception as e:
             self.logger.error(f"Unexpected error: {e}")

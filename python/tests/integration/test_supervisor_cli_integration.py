@@ -232,8 +232,14 @@ class TestSupervisorCLIIntegration:
                 # supervisord needs time to stop child processes
                 stdout, stderr = process.communicate(timeout=10)
 
-                # Should have terminated (any exit code is fine, we just want it to stop)
-                assert process.returncode is not None
+                # An external SIGTERM is a REQUESTED shutdown: the entrypoint's
+                # signal handler must exit 0 (unchanged by the fail-closed FATAL
+                # work, which only forces exit 1 on shutdowns the entrypoint did
+                # NOT request). Confirm the original exit code is preserved.
+                assert process.returncode == 0, (
+                    f"SIGTERM should exit 0, got {process.returncode}.\n"
+                    f"stdout:\n{stdout}\nstderr:\n{stderr}"
+                )
 
             except subprocess.TimeoutExpired:
                 process.kill()
@@ -332,11 +338,17 @@ sys.exit(0)
                         process.communicate()
 
     def test_startup_retry_limit(self, clean_env):
-        """Test that supervisor respects startretries limit."""
+        """Test that supervisor respects startretries limit and fails closed.
+
+        After the app program exhausts its start retries and reaches FATAL,
+        standard-supervisor must shut supervisord down and EXIT with code 1
+        within a bounded timeout. Previously supervisord stayed alive on FATAL,
+        black-holing the container.
+        """
         env = {
             "PROCESS_AUTO_RECOVERY": "true",
             "SUPERVISOR_PROGRAM__APP_STARTSECS": "5",  # Process must run 5 seconds to be "started"
-            "SUPERVISOR_PROGRAM__APP_STARTRETRIES": "3",  # Only 3 startup attempts
+            "SUPERVISOR_PROGRAM__APP_STARTRETRIES": "2",  # Only 2 retries (3 attempts total)
             "SUPERVISOR_PROGRAM__APP_AUTORESTART": "true",
             "LOG_LEVEL": "info",
         }
@@ -363,8 +375,9 @@ print('Process failing before startsecs...', flush=True)
 exit(1)
 """)
 
-            # Run supervisor with the failing script
-            # Use Popen since supervisord won't exit after FATAL
+            # Run supervisor with the failing script. The FATAL event listener
+            # should shut supervisord down once retries are exhausted, so the
+            # process must exit on its own within the timeout.
             process = subprocess.Popen(
                 [
                     sys.executable,
@@ -381,54 +394,51 @@ exit(1)
             )
 
             try:
-                # Wait for retries to complete (should take ~10 seconds)
-                time.sleep(15)
-
-                # Verify config was generated
-                assert os.path.exists(config_path), "Config file should exist"
-                config = parse_supervisor_config(config_path)
-                program_section = config["program:app"]
-                assert program_section["startretries"] == "3"
-                assert program_section["startsecs"] == "5"
-
-                # Check startup attempts
-                assert os.path.exists(
-                    startup_log
-                ), "Startup log should have been created"
-
-                with open(startup_log, "r") as f:
-                    startup_attempts = f.read().strip().split("\n")
-                    attempt_count = len([line for line in startup_attempts if line])
-
-                # Should have made exactly startretries + 1 attempts (initial + retries)
-                expected_attempts = 4  # 1 initial + 3 retries
-                assert (
-                    attempt_count == expected_attempts
-                ), f"Expected {expected_attempts} startup attempts, got {attempt_count}"
-
-                # Check supervisord log for FATAL state
-                log_path = "/tmp/supervisord-app.log"
-                if os.path.exists(log_path):
-                    with open(log_path, "r") as f:
-                        log_content = f.read()
-                        assert (
-                            "gave up:" in log_content
-                            and "entered FATAL state" in log_content
-                        ), "Supervisor should have entered FATAL state"
-
-                print(
-                    f"✅ Supervisor made exactly {attempt_count} startup attempts before giving up"
+                # Bounded wait: 3 attempts * ~2s runtime plus supervisord backoff
+                # and shutdown is well under 60s. A TimeoutExpired here means the
+                # container would have black-holed.
+                stdout, stderr = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                pytest.fail(
+                    "standard-supervisor did not exit after the app program "
+                    "reached FATAL; the container would black-hole."
                 )
 
-            finally:
-                # Clean up
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.communicate(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.communicate()
+            # Must fail closed with exit code 1 so orchestrators replace the host.
+            assert process.returncode == 1, (
+                f"Expected exit code 1 on FATAL, got {process.returncode}.\n"
+                f"stdout:\n{stdout}\nstderr:\n{stderr}"
+            )
+
+            # Verify config was generated with expected retry settings and that
+            # the FATAL event listener is wired up.
+            assert os.path.exists(config_path), "Config file should exist"
+            config = parse_supervisor_config(config_path)
+            program_section = config["program:app"]
+            assert program_section["startretries"] == "2"
+            assert program_section["startsecs"] == "5"
+            assert "eventlistener:fatal_exit" in config.sections()
+            assert config["eventlistener:fatal_exit"]["events"] == "PROCESS_STATE_FATAL"
+
+            # Check startup attempts
+            assert os.path.exists(startup_log), "Startup log should have been created"
+
+            with open(startup_log, "r") as f:
+                startup_attempts = f.read().strip().split("\n")
+                attempt_count = len([line for line in startup_attempts if line])
+
+            # Should have made exactly startretries + 1 attempts (initial + retries)
+            expected_attempts = 3  # 1 initial + 2 retries
+            assert (
+                attempt_count == expected_attempts
+            ), f"Expected {expected_attempts} startup attempts, got {attempt_count}"
+
+            print(
+                f"✅ Supervisor made {attempt_count} startup attempts, then exited "
+                f"with code {process.returncode} on FATAL"
+            )
 
     def test_configuration_validation_error(self, clean_env):
         """Test CLI with invalid configuration."""

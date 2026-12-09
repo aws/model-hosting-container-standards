@@ -5,12 +5,45 @@ This module provides functionality to generate supervisord configuration files
 based on environment variables and framework-specific settings.
 """
 
+import shlex
+import sys
 from pathlib import Path
+from typing import Optional
 
 from ..logging_config import get_logger
 from .models import ConfigurationError, SupervisorConfig
 
 logger = get_logger(__name__)
+
+# Fully-qualified module for the FATAL event listener, run as `python -m ...`.
+_FATAL_LISTENER_MODULE = (
+    "model_hosting_container_standards.supervisor.scripts.fatal_listener"
+)
+
+
+def _quote_supervisord_arg(value: str) -> str:
+    """Quote one token for a supervisord ``command=`` value.
+
+    supervisord parses ``command=`` in two steps: it first applies ``%(...)s``
+    expansion (plain ``value % expansions``) and then ``shlex.split``. A token
+    therefore needs both:
+
+    * ``shlex.quote`` so a path containing a space or shell metacharacter
+      (e.g. ``/opt/my venv/bin/python``) stays a single token after the split,
+      and
+    * any literal ``%`` doubled to ``%%`` so the expansion emits a single
+      ``%`` instead of raising on an unknown/incomplete format key.
+
+    The doubling is purely for supervisord's own runtime ``%(...)s`` expansion
+    of ``command=``. The INI file itself is written by ``_dict_to_ini_string``
+    with ``configparser(interpolation=None)``, which serializes values verbatim
+    and does not reject a lone ``%`` -- so this is not about configparser
+    interpolation.
+
+    ``shlex.quote`` leaves ``%`` untouched (it is a shell-safe character), so the
+    doubling must be applied after quoting.
+    """
+    return shlex.quote(value).replace("%", "%%")
 
 
 # Supervisord configuration template for LLM service monitoring
@@ -32,20 +65,52 @@ logger = get_logger(__name__)
 #   app                       FATAL     can't find command '/path/to/missing/binary'
 #   app                       FATAL     spawn error
 #
-# When a program enters FATAL state (too many restart failures), the entrypoint script
-# will detect this and exit with code 1 to signal container failure.
+# Fail-closed on FATAL:
+# supervisord runs with nodaemon and does NOT exit when a program exhausts its
+# start retries; it marks the program FATAL and keeps running, leaving the
+# container up with nothing serving (a black hole SageMaker cannot detect). To
+# make the container fail closed, the base config registers an
+# [eventlistener:fatal_exit] subscribed to PROCESS_STATE_FATAL. When any
+# supervised program (other than the listener itself) enters FATAL the listener
+# signals supervisord to shut down; the
+# entrypoint (standard_supervisor.run) treats that unrequested supervisord
+# shutdown as a failure and exits with code 1 so orchestrators (SageMaker,
+# Docker, Kubernetes) replace the host.
+#
+# Note: a program reaches FATAL only after exhausting start retries from
+# BACKOFF, i.e. when each attempt exits within ``startsecs``. A process that
+# stays up past ``startsecs`` and then crashes resets backoff and (with
+# autorestart=true) is respawned indefinitely, so FATAL never fires. To fail
+# closed on a crash that happens after a long model load, set
+# SUPERVISOR_PROGRAM__APP_STARTSECS above the worst-case startup time.
 def get_base_config_template(
     program_name: str,
     log_level: str,
     framework_command: str,
     auto_restart: str,
     max_start_retries: int,
+    python_executable: Optional[str] = None,
 ) -> dict:
     """Get base supervisord configuration as dictionary structure.
 
     Note: We don't use supervisorctl for process management, but supervisord
     still needs minimal RPC configuration for its internal operations.
+
+    An [eventlistener:fatal_exit] section is always included so that the
+    container fails closed when the supervised program enters FATAL state. It
+    runs this package's fatal_listener module, which triggers supervisord
+    shutdown. ``python_executable`` selects the interpreter used to run the
+    listener (defaults to the current interpreter, which is the one running the
+    entrypoint and therefore has this package and supervisor installed).
     """
+    # supervisord re-parses command= (it expands %(...)s and then runs
+    # shlex.split), so the interpreter token must be both shell-quoted and
+    # percent-escaped: an interpreter path containing a space or a '%' (e.g.
+    # "/opt/my venv/bin/python") must stay a single intact token so the event
+    # listener starts -- an unparseable command= would silently prevent the
+    # listener from starting and defeat the fail-closed guarantee.
+    interpreter = _quote_supervisord_arg(python_executable or sys.executable)
+    fatal_listener_command = f"{interpreter} -m {_FATAL_LISTENER_MODULE}"
     return {
         "supervisord": {
             "nodaemon": "true",
@@ -54,7 +119,18 @@ def get_base_config_template(
             "pidfile": f"/tmp/supervisord-{program_name}.pid",
         },
         f"program:{program_name}": {
-            "command": framework_command,
+            # Escape any literal '%' in the launch command. supervisord
+            # re-applies %(...)s expansion to command= at runtime, so a lone
+            # '%' in a value (e.g. a vLLM arg) would otherwise raise on an
+            # unknown/incomplete format key; doubling it to '%%' makes
+            # supervisord emit a single literal '%' into the program's argv.
+            # (The INI writer, _dict_to_ini_string, uses
+            # configparser(interpolation=None) and does not itself reject '%'.)
+            # framework_command is already a shlex-joined literal argv, so only
+            # the '%'->'%%' doubling is applied here -- no shell re-quoting, and
+            # any supervisord-style %(...)s token in the launch command is
+            # passed through to argv literally rather than expanded.
+            "command": framework_command.replace("%", "%%"),
             "autostart": "true",
             "autorestart": auto_restart,
             "startretries": str(max_start_retries),
@@ -70,6 +146,19 @@ def get_base_config_template(
             "stopasgroup": "true",
             "killasgroup": "true",
         },
+        # Event listener that fails the container closed on PROCESS_STATE_FATAL.
+        # stdout is reserved for the event listener protocol, so it is sent to
+        # /dev/null here; diagnostics from the listener go to stderr.
+        "eventlistener:fatal_exit": {
+            "command": fatal_listener_command,
+            "events": "PROCESS_STATE_FATAL",
+            "autostart": "true",
+            "autorestart": "true",
+            "stdout_logfile": "/dev/null",
+            "stdout_logfile_maxbytes": "0",
+            "stderr_logfile": "/dev/stderr",
+            "stderr_logfile_maxbytes": "0",
+        },
     }
 
 
@@ -77,6 +166,7 @@ def generate_supervisord_config(
     config: SupervisorConfig,
     launch_command: str,
     program_name: str = "app",
+    python_executable: Optional[str] = None,
 ) -> str:
     """Generate supervisord configuration content with validation and logging.
 
@@ -88,6 +178,8 @@ def generate_supervisord_config(
         config: SupervisorConfig instance with supervisor settings.
         launch_command: Command to execute in the supervised program
         program_name: Name for the supervisord program section
+        python_executable: Interpreter used to run the FATAL event listener
+            (defaults to the current interpreter)
 
     Returns:
         str: Complete supervisord configuration file content
@@ -121,6 +213,7 @@ def generate_supervisord_config(
             framework_command=launch_command,
             auto_restart=auto_restart,
             max_start_retries=config.max_start_retries,
+            python_executable=python_executable,
         )
 
         # Merge custom configuration sections
@@ -140,6 +233,7 @@ def write_supervisord_config(
     config: SupervisorConfig,
     launch_command: str,
     program_name: str = "app",
+    python_executable: Optional[str] = None,
 ) -> None:
     """Write supervisord configuration to file with comprehensive error handling.
 
@@ -151,6 +245,8 @@ def write_supervisord_config(
         config: SupervisorConfig instance with supervisor settings.
         launch_command: Command to execute in the supervised program
         program_name: Name for the supervisord program section
+        python_executable: Interpreter used to run the FATAL event listener
+            (defaults to the current interpreter)
 
     Raises:
         ConfigurationError: If configuration generation or validation fails
@@ -160,7 +256,10 @@ def write_supervisord_config(
     try:
         # Generate configuration content
         config_content = generate_supervisord_config(
-            config, launch_command, program_name
+            config,
+            launch_command,
+            program_name,
+            python_executable=python_executable,
         )
 
         # Create parent directories if they don't exist
@@ -229,7 +328,18 @@ def _dict_to_ini_string(config_dict: dict) -> str:
     import configparser
     from io import StringIO
 
-    config = configparser.ConfigParser()
+    # Use no interpolation: configparser is only a serializer here and must not
+    # impose its own %(...)s interpolation on values. With the default
+    # BasicInterpolation, config.set() raises ValueError on any lone '%' in a
+    # value -- base OR a custom SUPERVISOR_* override -- which would fail config
+    # generation outright. Writing verbatim keeps each value's native supervisord
+    # syntax (a literal '%' doubled to '%%', or a '%(ENV_X)s' expansion) intact
+    # and consistent across base and custom sections. The base command and the
+    # listener interpreter are still '%'-escaped at construction time because
+    # they carry a literal launch command / path that supervisord un-doubles at
+    # runtime; custom sections are authored as supervisord config and keep their
+    # own escaping, exactly as a hand-written supervisord.conf would.
+    config = configparser.ConfigParser(interpolation=None)
 
     # Add sections and their key-value pairs
     for section_name, section_config in config_dict.items():
