@@ -115,15 +115,9 @@ class StandardSupervisor:
 
     def __init__(self):
         self.logger = get_logger(__name__)
-        self._setup_logging()
 
         self.process_manager = ProcessManager(self.logger)
         self.signal_handler = SignalHandler(self.process_manager, self.logger)
-
-    def _setup_logging(self) -> None:
-        """Configure logging based on environment."""
-        log_level = os.getenv("LOG_LEVEL", "INFO").upper()
-        self.logger.setLevel(getattr(logging, log_level, logging.INFO))
 
     def parse_arguments(self) -> List[str]:
         """Parse command-line arguments to extract launch command."""
