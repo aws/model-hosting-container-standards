@@ -5,6 +5,7 @@ These tests focus on individual components of the standard-supervisor CLI
 without requiring actual supervisor processes or system integration.
 """
 
+import logging
 import os
 import shlex
 import signal
@@ -159,21 +160,26 @@ class TestStandardSupervisor:
         assert supervisor.process_manager is not None
         assert supervisor.signal_handler is not None
 
-    @patch.dict(os.environ, {"LOG_LEVEL": "DEBUG"})
-    def test_setup_logging_debug(self):
-        """Test logging setup with DEBUG level."""
-        supervisor = StandardSupervisor()
-
-        # Logger should be set to DEBUG level
-        assert supervisor.logger.level <= 10  # DEBUG is 10
-
-    @patch.dict(os.environ, {"LOG_LEVEL": "ERROR"})
-    def test_setup_logging_error(self):
-        """Test logging setup with ERROR level."""
-        supervisor = StandardSupervisor()
-
-        # Logger should be set to ERROR level
-        assert supervisor.logger.level >= 40  # ERROR is 40
+    @pytest.mark.parametrize(
+        "env, expected",
+        [
+            ({"LOG_LEVEL": "DEBUG"}, logging.DEBUG),
+            ({"LOG_LEVEL": "ERROR"}, logging.ERROR),
+            ({"LOG_LEVEL": "warning"}, logging.WARNING),
+            ({"LOG_LEVEL": "10"}, logging.DEBUG),
+            ({"LOG_LEVEL": "40"}, logging.ERROR),
+            ({"LOG_LEVEL": "invalid"}, logging.ERROR),
+            ({}, logging.ERROR),
+            (
+                {"SAGEMAKER_CONTAINER_LOG_LEVEL": "30", "LOG_LEVEL": "DEBUG"},
+                logging.WARNING,
+            ),
+        ],
+    )
+    def test_setup_logging(self, env, expected):
+        """Use the shared logging configuration for supervisor messages."""
+        with patch.dict(os.environ, env, clear=True):
+            assert StandardSupervisor().logger.level == expected
 
     def test_parse_arguments_valid(self):
         """Test argument parsing with valid arguments."""
